@@ -2192,6 +2192,103 @@ def winter_label_from_analysis_year(analysis_year):
     return f"{y - 1}/{y}"
 
 
+def frio_campana_en_curso(analysis_year, hoy=None):
+    """¿La campaña de frío de ese año de análisis aún no ha terminado?"""
+    _h = pd.Timestamp.now() if hoy is None else pd.Timestamp(hoy)
+    _ini, _fin = winter_period_from_analysis_year(analysis_year)
+    return bool(_ini <= _h <= _fin)
+
+
+def frio_progreso_campana(history, analysis_year, hoy=None):
+    """Seguimiento de una campaña de frío EN CURSO, comparada con las anteriores **a la misma
+    fecha**. Sin esto habría que esperar al 31 de marzo para saber si se va bien o mal.
+
+    Devuelve (dict con el avance, DataFrame comparativo). El corte de cada campaña anterior se
+    hace al MISMO número de días desde el 1 de noviembre, que es como se comparan peras con
+    peras.
+    """
+    _h = (pd.Timestamp.now() if hoy is None else pd.Timestamp(hoy)).normalize()
+    _ini, _fin = winter_period_from_analysis_year(analysis_year)
+    _dias = int((min(_h, _fin.normalize()) - _ini.normalize()).days) + 1
+    _total = int((_fin.normalize() - _ini.normalize()).days) + 1
+    avance = {"dias": max(_dias, 0), "total": _total,
+              "pct": round(100.0 * max(_dias, 0) / _total) if _total else 0,
+              "desde": _ini, "hasta": _fin, "corte": min(_h, _fin.normalize())}
+    if history is None or history.empty:
+        return avance, pd.DataFrame()
+    filas = []
+    for _y in sorted({int(x) for x in pd.to_datetime(history["fecha_hora"], errors="coerce")
+                      .dt.year.dropna()} | {int(analysis_year)}):
+        _i, _f = winter_period_from_analysis_year(_y)
+        _corte = min(_i.normalize() + pd.Timedelta(days=max(_dias, 1) - 1)
+                     + pd.Timedelta(hours=23), _f)
+        _sub = history[(history["fecha_hora"] >= _i) & (history["fecha_hora"] <= _corte)]
+        if _sub.empty or _sub["fecha_hora"].dt.date.nunique() < 1:
+            continue
+        _res, _, _, _ = winter_chill_summary(_sub, _y)
+        if _res.empty:
+            continue
+        _r = _res.iloc[0]
+        filas.append({
+            "Campaña": winter_label_from_analysis_year(_y)
+                       + (" · en curso" if _y == int(analysis_year) else ""),
+            "Chill Portions": round(float(_r["Chill Portions"]), 1),
+            "Horas frío <7 ºC": int(_r["Horas frío <7 ºC"]),
+            "Utah": round(float(_r["Utah Chill Units"]), 0),
+            "Temp media ºC": round(float(_r["Temp media periodo frío ºC"]), 1),
+            "Días contados": int(_sub["fecha_hora"].dt.date.nunique()),
+            "_y": _y,
+        })
+    df = pd.DataFrame(filas)
+    if not df.empty:
+        # La media de las campañas ANTERIORES, para saber si vamos por encima o por debajo.
+        _ant = df[df["_y"] != int(analysis_year)]
+        if not _ant.empty:
+            avance["media_cp"] = float(_ant["Chill Portions"].mean())
+            avance["media_horas"] = float(_ant["Horas frío <7 ºC"].mean())
+        _mia = df[df["_y"] == int(analysis_year)]
+        if not _mia.empty:
+            avance["cp"] = float(_mia["Chill Portions"].iloc[0])
+            avance["horas"] = float(_mia["Horas frío <7 ºC"].iloc[0])
+        df = df.drop(columns=["_y"])
+    return avance, df
+
+
+def render_frio_progreso(history, analysis_year, movil=False):
+    """Aviso de «campaña en curso» + comparación con las anteriores a la misma fecha."""
+    avance, df = frio_progreso_campana(history, analysis_year)
+    _txt = (f"⏳ **Campaña en curso** · del {avance['desde']:%d/%m/%Y} al {avance['hasta']:%d/%m/%Y} · "
+            f"llevas **{avance['dias']} de {avance['total']} días** ({avance['pct']} %). "
+            f"Las cifras de abajo son **lo acumulado hasta el {avance['corte']:%d/%m}**, no la "
+            f"campaña entera.")
+    if avance.get("cp") is not None and avance.get("media_cp"):
+        _d = avance["cp"] - avance["media_cp"]
+        _txt += (f" A esta misma fecha, la media de las campañas anteriores era de "
+                 f"**{_fmt_es_number(avance['media_cp'], 1)} CP**; vas "
+                 f"**{_fmt_es_number(abs(_d), 1)} CP {'por encima' if _d >= 0 else 'por debajo'}**.")
+    st.info(_txt)
+    if df is not None and not df.empty and len(df) > 1:
+        st.markdown(f"**Cómo va frente a otros años, a los mismos {avance['dias']} días de campaña**")
+        if movil:
+            import html as _h
+            _tarj = []
+            for _, r in df.iloc[::-1].iterrows():
+                _en = "en curso" in str(r["Campaña"])
+                _tarj.append(_carpo_movil_tarjeta(
+                    _h.escape(str(r["Campaña"])),
+                    [f"🔬 <b>{_fmt_es_number(r['Chill Portions'], 1)} CP</b> · "
+                     f"❄️ {_fmt_es_number(r['Horas frío <7 ºC'], 0)} h <7 ºC",
+                     f"<span style='color:#555'>Utah {_fmt_es_number(r['Utah'], 0)} · "
+                     f"{_fmt_es_number(r['Temp media ºC'], 1)} ºC de media</span>"],
+                    "#0277bd" if _en else "#9e9e9e"))
+            st.markdown("".join(_tarj), unsafe_allow_html=True)
+        else:
+            st_tabla(df, use_container_width=True, hide_index=True)
+        st.caption("Cada campaña cortada en el **mismo día** desde el 1 de noviembre, para que la "
+                   "comparación sea justa. Las campañas viejas con menos días contados es que no "
+                   "tenían dato del sensor en toda esa ventana.")
+
+
 def available_chill_analysis_years(df):
     """
     Devuelve años seleccionables para frío invernal.
@@ -2211,7 +2308,11 @@ def available_chill_analysis_years(df):
         start, end = winter_period_from_analysis_year(y)
         # Solo incluir si hay datos reales en ese periodo (no solo solapamiento futuro)
         overlap = df[(df["fecha_hora"] >= start) & (df["fecha_hora"] <= end)]
-        if not overlap.empty and len(overlap) >= 24:  # al menos 24 horas de datos
+        # Campaña EN CURSO: basta con que haya UNA hora. Con el mínimo de 24 h, el 1 de
+        # noviembre por la mañana la campaña que acababa de empezar no salía en el selector
+        # y no se podía ir siguiendo el frío (aviso del usuario, 01/11/2026).
+        _minimo = 1 if frio_campana_en_curso(y) else 24
+        if not overlap.empty and len(overlap) >= _minimo:
             years.append(y)
 
     return years
@@ -10813,9 +10914,10 @@ def analysis_tab(history, soil_type, hoja_threshold):
         )
 
 
-def _frio_cumplimiento_filas(variedades, _cp_acum):
+def _frio_cumplimiento_filas(variedades, _cp_acum, en_curso=False):
     """¿Cumple cada variedad su frío (Chill Portions, SERIDA)? Filas de la tabla del ordenador;
-    las usa también el móvil."""
+    las usa también el móvil. Con la campaña EN CURSO no se dice «no cumple» —todavía no ha
+    acabado—, sino cuánto le falta."""
     _rows = []
     for _v in variedades:
         _req = chill_requirement_cp(_v)
@@ -10829,7 +10931,8 @@ def _frio_cumplimiento_filas(variedades, _cp_acum):
             "Req. (CP)": f"{_req:.0f}{_mark}",
             "Acumulado (CP)": f"{_cp_acum:.0f}",
             "Margen": f"{_margin:+.0f}",
-            "Estado": "✅ Cumple" if _ok else "❌ No cumple",
+            "Estado": ("✅ Cumple" if _ok else
+                       (f"⏳ Le faltan {abs(_margin):.0f} CP" if en_curso else "❌ No cumple")),
         })
     return _rows
 
@@ -10841,6 +10944,8 @@ def _render_frio_zona(hist, zona, selected_chill_year, selected_season):
     variedades = variedades_de_zona(zona)
     _zk = "rio" if zona == ZONA_RIO else "nave"
     chill_summary, chill_daily, chill_start, chill_end = winter_chill_summary(hist, selected_chill_year)
+    if frio_campana_en_curso(selected_chill_year):
+        render_frio_progreso(hist, selected_chill_year)
 
     if chill_summary.empty:
         st.warning("No hay datos de temperatura para esa campaña.")
@@ -10954,7 +11059,8 @@ def _render_frio_zona(hist, zona, selected_chill_year, selected_season):
                 "referencia es **Chill Portions (Dynamic)**: las horas de frío sobreestiman "
                 "el declive en clima templado y conviene no fiarse solo de ellas."
             )
-            _rows = _frio_cumplimiento_filas(variedades, _cp_acum)
+            _rows = _frio_cumplimiento_filas(variedades, _cp_acum,
+                                             en_curso=frio_campana_en_curso(selected_chill_year))
             _req_df = pd.DataFrame(_rows).sort_values("Variedad").reset_index(drop=True)
             st_tabla(_req_df, use_container_width=True, hide_index=True)
             st.caption(
@@ -11052,7 +11158,9 @@ def render_frio_movil(history):
     if not _anios:
         st.info("No hay datos suficientes para calcular campañas de frío.")
     else:
-        _camp = {winter_label_from_analysis_year(a): a for a in reversed(_anios)}
+        _camp = {winter_label_from_analysis_year(a)
+                 + (" · en curso" if frio_campana_en_curso(a) else ""): a
+                 for a in reversed(_anios)}
         _sel = st.selectbox("Campaña de frío (1 nov → 31 mar)", list(_camp), key="mob_frio_campana")
         _anio = _camp[_sel]
         _ini, _fin = winter_period_from_analysis_year(_anio)
@@ -11068,6 +11176,8 @@ def render_frio_movil(history):
                     f"{ZONA_RIO_MANDA_DESDE.year + 1}); hasta entonces los campos del Río se calculan "
                     "con la Nave.")
         else:
+            if frio_campana_en_curso(_anio):
+                render_frio_progreso(_hist, _anio, movil=True)
             _cs, _cd, _, _ = winter_chill_summary(_hist, _anio)
             if _cs.empty:
                 st.warning("No hay datos de temperatura para esa campaña.")
@@ -11104,15 +11214,18 @@ def render_frio_movil(history):
                 variedades = variedades_de_zona(_zona)
                 st.markdown("#### ✅ ¿Cumple cada variedad su frío?")
                 _tarj = []
-                for _f in sorted(_frio_cumplimiento_filas(variedades, _cp_acum), key=lambda x: x["Variedad"]):
+                for _f in sorted(_frio_cumplimiento_filas(
+                        variedades, _cp_acum, en_curso=frio_campana_en_curso(_anio)),
+                        key=lambda x: x["Variedad"]):
                     _ok = str(_f["Estado"]).startswith("✅")
+                    _pend = str(_f["Estado"]).startswith("⏳")
                     _tarj.append(_carpo_movil_tarjeta(
                         f"{_f['Estado'][:1]} {_h.escape(str(_f['Variedad']))}",
                         [f"Necesita <b>{str(_f['Req. (CP)']).split(' ')[0]} CP</b>"
                          + (" " + str(_f['Req. (CP)']).split(' ', 1)[1] if ' ' in str(_f['Req. (CP)']) else "")
                          + f" · acumulado <b>{_f['Acumulado (CP)']} CP</b> · "
                          f"margen <b>{_f['Margen']}</b>"],
-                        "#2e7d32" if _ok else "#c62828"))
+                        "#2e7d32" if _ok else ("#0277bd" if _pend else "#c62828")))
                 st.markdown("".join(_tarj), unsafe_allow_html=True)
 
                 _bloom_df, _bmeta = variety_bloom_predictions(_hist, _anio, variedades=variedades)
