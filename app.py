@@ -23363,6 +23363,11 @@ def load_produccion_from_supabase():
         return None, "No se encontró histórico de producción en Supabase."
     try:
         df = pd.read_parquet(io.BytesIO(r.content), engine="pyarrow")
+        # Nombres de campo normalizados también AL CARGAR: lo guardado antes de añadir un
+        # alias (p. ej. «Yolanda» → «GY», 15/12/2026) seguiría con el nombre viejo y saldría
+        # como un campo aparte hasta volver a importar el Excel.
+        if "Campo" in df.columns:
+            df["Campo"] = df["Campo"].apply(produccion_normalizar_campo)
         años = sorted(df["Año"].unique())
         return df, f"Producción cargada: {len(df)} filas, años {años[0]}–{años[-1]}."
     except Exception as e:
