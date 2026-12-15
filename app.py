@@ -3605,7 +3605,8 @@ def render_chill_comparison_explanation(cmp_df, monthly_df=None):
 # sitio entre esta tabla y la de carpocapsa; corregido.
 FIELDS_BASE_ROWS = [
     {"Campo": "Campazón", "Superficie ha": 1.99, "Superficie arbolada ha": 1.71, "Variedades actuales": "Durona de Tresali, Raxao, Regona"},
-    {"Campo": "GY", "Superficie ha": 1.92, "Superficie arbolada ha": 1.72, "Variedades actuales": "Amariega, Gallinal"},
+    {"Campo": "GY", "Superficie ha": 1.92, "Superficie arbolada ha": 1.72, "Variedades actuales": "Amariega, Gallinal",
+     "Observaciones": "También se llama Yolanda (así figura en el Excel de producción, que se normaliza a GY)"},
     {"Campo": "Huertona", "Superficie ha": 0.80, "Superficie arbolada ha": 0.67, "Variedades actuales": "Regona"},
     {"Campo": "Los Pinos 1", "Superficie ha": 0.80, "Superficie arbolada ha": 0.80, "Variedades actuales": "Collaos, Raxona Dulce"},
     {"Campo": "Los Pinos 2", "Superficie ha": 0.68, "Superficie arbolada ha": 0.68, "Variedades actuales": "Durona de Tresali, Regona"},
@@ -25307,6 +25308,11 @@ CAMPO_NORMALIZAR = {
     "S 11": "Sector 11", "S 12": "Sector 12",
     "S 1 ": "Sector 1",
     "P. Rincón": "Piedrona Rincón",
+    # El MISMO campo con dos nombres: el Excel de producción lo llama «Yolanda» y el resto
+    # de la app (base de campos, riego, carpocapsa, suelos) lo llama «GY». Sin esto salían
+    # como dos campos distintos y Yolanda se quedaba sin superficie oficial, así que el
+    # selector de superficie de Producción no podía usarla (usuario, 15/12/2026).
+    "Yolanda": "GY", "YOLANDA": "GY", "yolanda": "GY", "Yolanda (GY)": "GY", "GY (Yolanda)": "GY",
 }
 
 
