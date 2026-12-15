@@ -25979,7 +25979,14 @@ def produccion_tab(history):
             with sb1:
                 if st.button("⬆️ Guardar en Supabase", use_container_width=True, type="primary"):
                     ok, msg = upload_produccion_to_supabase(st.session_state.produccion_df)
-                    st.success(msg) if ok else st.error(msg)
+                    # Con el ternario SUELTO (`st.success(msg) if ok else st.error(msg)`) la
+                    # «magia» de Streamlit imprimía debajo el objeto DeltaGenerator y su
+                    # documentación entera: solo escribe lo que devuelven las expresiones que no
+                    # son una llamada, y un ternario no lo es (aviso del usuario, 15/12/2026).
+                    if ok:
+                        st.success(msg)
+                    else:
+                        st.error(msg)
             with sb2:
                 if st.button("⬇️ Cargar desde Supabase", use_container_width=True):
                     df, msg = load_produccion_from_supabase()
