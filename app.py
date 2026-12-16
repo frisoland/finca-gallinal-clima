@@ -25867,6 +25867,10 @@ def render_produccion_movil(history):
                 st.markdown(_carpo_movil_tarjeta(f"Últimos {len(_peo)} (de {len(_pc)} campos)", _peo, "#c62828"),
                             unsafe_allow_html=True)
 
+        # ── Marras y densidad ───────────────────────────────────────────────────────
+        st.markdown(f"#### 🌳 Marras y densidad · {int(_anio)}")
+        render_marras_produccion(df, _anio, movil=True)
+
     st.divider()
     if st.toggle("📋 Ver pantalla completa (lo mismo que en el ordenador)", key="prod_movil_completa",
                  help="Importar el Excel, tablas por campo, variedad y portainjerto, y la correlación con el clima."):
@@ -25948,6 +25952,103 @@ def selector_superficie_produccion(clave, df=None):
             f"25 parcelas, 18 tienen las dos cifras distintas (Sector 11 y Piedrona Rincón, "
             f"poco más de la mitad del recinto plantada), así que los kg/ha se mueven bastante.")
     return _modo
+
+
+def produccion_marras(df, anio):
+    """Árboles perdidos y densidad por campo en una campaña.
+
+    Referencia: el **máximo histórico** de árboles de ese campo en el Excel (la app no sabe con
+    cuántos se plantó). Devuelve un DataFrame por campo con: árboles del año, máximo y su año,
+    perdidos (nº y %), densidad (árboles/ha), árboles vivos no productivos y kg/árbol.
+    """
+    if df is None or df.empty or "Num_arboles" not in df.columns:
+        return pd.DataFrame()
+    g = (df.groupby(["Campo", "Año"])
+           .agg(Arb=("Num_arboles", "sum"), Prod=("Arboles_prod", "sum"),
+                Ha=("Ha", "sum"), Kg=("Kg", "sum"))
+           .reset_index())
+    g["Arb"] = pd.to_numeric(g["Arb"], errors="coerce")
+    _ano = g[g["Año"] == int(anio)]
+    if _ano.empty:
+        return pd.DataFrame()
+    filas = []
+    for _, r in _ano.iterrows():
+        _hist = g[g["Campo"] == r["Campo"]]
+        _max = float(_hist["Arb"].max()) if _hist["Arb"].notna().any() else np.nan
+        _anio_max = (int(_hist.loc[_hist["Arb"].idxmax(), "Año"])
+                     if _hist["Arb"].notna().any() else None)
+        _arb = float(r["Arb"]) if pd.notna(r["Arb"]) else np.nan
+        _perd = (_max - _arb) if (pd.notna(_max) and pd.notna(_arb)) else np.nan
+        _prod = float(r["Prod"]) if pd.notna(r["Prod"]) else np.nan
+        filas.append({
+            "Campo": r["Campo"],
+            "Árboles": int(_arb) if pd.notna(_arb) else None,
+            "Máximo histórico": int(_max) if pd.notna(_max) else None,
+            "Año del máximo": _anio_max,
+            "Perdidos": int(_perd) if pd.notna(_perd) else None,
+            "% perdidos": round(100.0 * _perd / _max, 1) if (pd.notna(_perd) and _max) else None,
+            "Árboles/ha": round(_arb / r["Ha"], 0) if r["Ha"] else None,
+            "Vivos no productivos": (int(_arb - _prod) if (pd.notna(_arb) and pd.notna(_prod))
+                                     else None),
+            "Kg/árbol productor": round(r["Kg"] / _prod, 1) if _prod else None,
+        })
+    out = pd.DataFrame(filas)
+    if out.empty:
+        return out
+    return out.sort_values(["% perdidos", "Campo"], ascending=[False, True]).reset_index(drop=True)
+
+
+def render_marras_produccion(df, anio, movil=False):
+    """Marras y densidad por campo: tabla en el ordenador, tarjetas en el móvil."""
+    import html as _h
+    _m = produccion_marras(df, anio)
+    st.caption(
+        "**Marra** = hueco en el marco de plantación: un sitio donde debería haber un árbol y no "
+        "lo hay (no arraigó o murió y no se repuso). **No** es lo mismo que un árbol **vivo que "
+        "este año no produjo** (eso va en su columna, y ahí entran los jóvenes y la vecería), ni "
+        "que un **arranque** a propósito, que sí cambia la plantación.\n\n"
+        "⚠️ La app **no sabe con cuántos árboles se plantó** cada campo, así que la referencia es "
+        "el **máximo de árboles que ese campo llegó a tener** en tu Excel. Es una pérdida desde su "
+        "mejor momento registrado, no la marra real contra el marco. En un campo **replantado este "
+        "año** el máximo es ahora, así que marcará cero. Y si junto con los árboles bajó la "
+        "**superficie** (se ve en «árboles/ha»: si apenas cambia, el campo no se ha clareado), "
+        "fue un **arranque** y no marras.")
+    if _m is None or _m.empty:
+        st.info("No hay datos de árboles para esa campaña.")
+        return
+    _tot_arb = int(pd.to_numeric(_m["Árboles"], errors="coerce").sum())
+    _tot_max = int(pd.to_numeric(_m["Máximo histórico"], errors="coerce").sum())
+    _tot_perd = _tot_max - _tot_arb
+    _n_con = int((pd.to_numeric(_m["% perdidos"], errors="coerce") > 0).sum())
+    _resumen = (f"🌳 **{_tot_arb:,}** árboles en {int(anio)} · máximo histórico sumado "
+                f"**{_tot_max:,}** · **{_tot_perd:,} perdidos** "
+                f"({100.0 * _tot_perd / _tot_max:.1f} %) en **{_n_con}** campos."
+                ).replace(",", ".")
+    if movil:
+        st.markdown(_resumen)
+        _tarj = []
+        for _, r in _m.iterrows():
+            _pct = r["% perdidos"] or 0
+            _lin = [f"🌳 <b>{r['Árboles']}</b> árboles · {_fmt_es_number(r['Árboles/ha'], 0)} por ha"]
+            if _pct > 0:
+                _lin.append(f"🔻 <b>{r['Perdidos']} perdidos</b> ({_fmt_es_number(_pct, 1)} %) "
+                            f"desde {int(r['Año del máximo'])}, que tuvo {r['Máximo histórico']}")
+            else:
+                _lin.append("✅ Sin pérdidas frente a su máximo")
+            _lin.append(f"<span style='color:#555'>{r['Vivos no productivos']} vivos sin producir · "
+                        f"{_fmt_es_number(r['Kg/árbol productor'], 1)} kg por árbol productor</span>")
+            _tarj.append(_carpo_movil_tarjeta(
+                _h.escape(marca_zona(str(r["Campo"]))), _lin,
+                "#c62828" if _pct >= 10 else ("#ef6c00" if _pct > 0 else "#2e7d32")))
+        st.markdown("".join(_tarj), unsafe_allow_html=True)
+    else:
+        st.markdown(_resumen)
+        _vista = _m.copy()
+        _vista["Campo"] = _vista["Campo"].apply(marca_zona)
+        st_tabla(_vista, use_container_width=True, hide_index=True)
+        st.caption("Ordenado por **% perdidos**. **Árboles/ha** usa la superficie elegida arriba, "
+                   "así que con «arbolada» o «recinto» es comparable entre años y con la del Excel "
+                   "sigue los cambios que hayas hecho tú.")
 
 
 def produccion_tab(history):
@@ -26085,8 +26186,16 @@ def produccion_tab(history):
         st.line_chart(pivot_campo.rename(index=str, columns=marca_zona))
         render_year_table(pivot_campo.round(0).rename(columns=marca_zona))
 
+    # ── 3b. Marras y densidad ─────────────────────────────────────────────────
+    st.markdown("### 3. Marras y densidad por campo")
+    _anios_marras = sorted(df["Año"].dropna().unique())
+    _anio_marras = st.selectbox(
+        "Campaña", _anios_marras[::-1], index=0, key="prod_marras_anio",
+        format_func=lambda a: str(int(a)))
+    render_marras_produccion(df, _anio_marras)
+
     # ── 4. Por variedad ───────────────────────────────────────────────────────
-    st.markdown("### 3. Producción por variedad")
+    st.markdown("### 4. Producción por variedad")
 
     por_var = df.groupby(["Año", "Variedad_nombre"]).agg(
         Kg=("Kg", "sum"), Ha=("Ha", "sum"), Arboles_prod=("Arboles_prod", "sum")
@@ -26109,7 +26218,7 @@ def produccion_tab(history):
         render_year_table(pivot_var.round(0))
 
     # ── 5. Por portainjerto ───────────────────────────────────────────────────
-    st.markdown("### 4. Producción por portainjerto")
+    st.markdown("### 5. Producción por portainjerto")
     st.caption("Comparativa de Kg/Ha y Kg/árbol productor según portainjerto, agregado por año.")
 
     por_porta = df.groupby(["Año", "Portainjerto_nombre"]).agg(
@@ -26126,7 +26235,7 @@ def produccion_tab(history):
     render_year_table(pivot_porta.round(1))
 
     # ── 6. Correlación clima-producción ──────────────────────────────────────
-    st.markdown("### 5. Correlación clima–producción")
+    st.markdown("### 6. Correlación clima–producción")
     st.caption(
         "Cruza los datos de producción con el histórico climático. "
         "Esta sección irá creciendo con nuevas correlaciones (horas frío, floración, carpocapsa...)."
