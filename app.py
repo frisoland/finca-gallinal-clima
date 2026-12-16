@@ -26020,22 +26020,25 @@ def render_marras_produccion(df, anio, movil=False):
     _tot_max = int(pd.to_numeric(_m["Máximo histórico"], errors="coerce").sum())
     _tot_perd = _tot_max - _tot_arb
     _n_con = int((pd.to_numeric(_m["% perdidos"], errors="coerce") > 0).sum())
-    _resumen = (f"🌳 **{_tot_arb:,}** árboles en {int(anio)} · máximo histórico sumado "
-                f"**{_tot_max:,}** · **{_tot_perd:,} perdidos** "
-                f"({100.0 * _tot_perd / _tot_max:.1f} %) en **{_n_con}** campos."
-                ).replace(",", ".")
+    _resumen = (f"🌳 **{_fmt_es_number(_tot_arb, 0)}** árboles en {int(anio)} · máximo histórico "
+                f"sumado **{_fmt_es_number(_tot_max, 0)}** · "
+                f"**{_fmt_es_number(_tot_perd, 0)} perdidos** "
+                f"({_fmt_es_number(100.0 * _tot_perd / _tot_max, 1)} %) en **{_n_con}** campos.")
     if movil:
         st.markdown(_resumen)
         _tarj = []
         for _, r in _m.iterrows():
             _pct = r["% perdidos"] or 0
-            _lin = [f"🌳 <b>{r['Árboles']}</b> árboles · {_fmt_es_number(r['Árboles/ha'], 0)} por ha"]
+            _lin = [f"🌳 <b>{_fmt_es_number(r['Árboles'], 0)}</b> árboles · "
+                    f"{_fmt_es_number(r['Árboles/ha'], 0)} por ha"]
             if _pct > 0:
-                _lin.append(f"🔻 <b>{r['Perdidos']} perdidos</b> ({_fmt_es_number(_pct, 1)} %) "
-                            f"desde {int(r['Año del máximo'])}, que tuvo {r['Máximo histórico']}")
+                _lin.append(f"🔻 <b>{_fmt_es_number(r['Perdidos'], 0)} perdidos</b> "
+                            f"({_fmt_es_number(_pct, 1)} %) desde {int(r['Año del máximo'])}, "
+                            f"que tuvo {_fmt_es_number(r['Máximo histórico'], 0)}")
             else:
                 _lin.append("✅ Sin pérdidas frente a su máximo")
-            _lin.append(f"<span style='color:#555'>{r['Vivos no productivos']} vivos sin producir · "
+            _lin.append(f"<span style='color:#555'>{_fmt_es_number(r['Vivos no productivos'], 0)} "
+                        f"vivos sin producir · "
                         f"{_fmt_es_number(r['Kg/árbol productor'], 1)} kg por árbol productor</span>")
             _tarj.append(_carpo_movil_tarjeta(
                 _h.escape(marca_zona(str(r["Campo"]))), _lin,
