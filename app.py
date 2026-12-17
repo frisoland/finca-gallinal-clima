@@ -32896,16 +32896,24 @@ def forecast_reliability_daily(history_df, archive_df=None, forecast_df=None, da
                 # FUTURO/HOY: previsto = previsión EN VIVO; real aún no ha ocurrido,
                 # salvo que HOY haya un evento EN CURSO → valor provisional con "*".
                 _hoy_abierto = bool(_oab and d == today)
-                # Lluvia MeteoGalicia en días FUTUROS: se intenta el valor en vivo y, si
-                # no hay (Streamlit Cloud no consigue conectar con servizos.meteogalicia.gal
-                # — nos bloquea las IPs de centro de datos), se cae al valor ARCHIVADO.
-                # El informe diario corre en GitHub Actions, que SÍ conecta, y cada mañana
-                # archiva la previsión de MeteoGalicia para los próximos días: así la
-                # columna se rellena igual sin depender de la conexión de la app.
+                # Lluvia de MeteoGalicia y del WRF9 en días FUTUROS: se intenta el valor
+                # en vivo y, si no hay (Streamlit Cloud no consigue conectar ni con
+                # servizos.meteogalicia.gal ni con windguru.cz — nos bloquean las IPs de
+                # centro de datos), se cae al valor ARCHIVADO. El informe diario corre en
+                # GitHub Actions, que SÍ conecta, y cada mañana archiva las dos previsiones
+                # para los próximos días: así las columnas se rellenan igual sin depender
+                # de la conexión de la app.
+                _arch_d = pred_map.get(td)
                 _mg_vivo = mg_rain.get(d) if mg_rain else None
-                _mg_arch = pred_map.get(td)
-                if _mg_vivo is None and _mg_arch is not None:
-                    _mg_vivo = _mg_arch.get("pred_rain_mg")
+                if _mg_vivo is None and _arch_d is not None:
+                    _mg_vivo = _arch_d.get("pred_rain_mg")
+                # Lo MISMO para el WRF9 de Windguru: a Streamlit Cloud también le falla la
+                # conexión con windguru.cz, así que en los días futuros la columna salía
+                # vacía aunque el informe diario (GitHub Actions, que sí conecta) hubiera
+                # archivado esos mismos días esa misma mañana (17/12/2026).
+                _wrf_vivo = wrf_rain.get(d) if wrf_rain else None
+                if _wrf_vivo is None and _arch_d is not None:
+                    _wrf_vivo = _arch_d.get("pred_rain_wrf")
                 rows.append({
                     "_sort": d, "Fecha": d.strftime("%d/%m") + (" 🔄" if _hoy_abierto else " 🔮"),
                     "Moteado prev.": _si(r.get("Mills_valor")),
@@ -32914,7 +32922,7 @@ def forecast_reliability_daily(history_df, archive_df=None, forecast_df=None, da
                     "Monilia real": (f"{int(_oo)}*" if _hoy_abierto else "—"),
                     "Oídio prev.": _si(r.get("Oidio_valor")),     "Oídio real": "—",
                     "Lluvia prev.": _sr(r.get("Lluvia")),
-                    "Lluvia WRF9": (_sr(wrf_rain.get(d)) if wrf_rain else "—"),
+                    "Lluvia WRF9": _sr(_wrf_vivo),
                     "Lluvia MG": _sr(_mg_vivo),
                     "Lluvia real": "—",
                 })
@@ -35553,7 +35561,14 @@ def render_fiabilidad_prevision(history_df, forecast_df):
                         "**Fuentes de lluvia**, todas contra **«Lluvia real»** del sensor: "
                         + _txt_prev +
                         " **«Lluvia WRF9»** es el WRF 9 km de Windguru (~3 días), independiente "
-                        "de las otras dos.")
+                        "de las otras dos.\n\n"
+                        "En los días futuros, «Lluvia MG» y «Lluvia WRF9» se piden en vivo y, si "
+                        "no hay respuesta (a esta app le bloquean la conexión con MeteoGalicia y "
+                        "con Windguru por correr en un centro de datos), se enseña lo que el "
+                        "**informe diario** archivó esa misma mañana. Si una de las dos sale "
+                        "vacía en los días 🔮, mira abajo la fecha de su última previsión "
+                        "archivada: si se ha quedado atrás, es que el informe diario no está "
+                        "corriendo.")
             # LAS COLUMNAS «prev.» DE INFECCIÓN TAMBIÉN CAMBIARON DE FUENTE a mitad del
             # histórico, y estas no se pueden quitar: son el contenido de la tabla. Al
             # menos hay que decir dónde está la costura, para no comparar entre sí dos
