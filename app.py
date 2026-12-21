@@ -5998,11 +5998,22 @@ def render_agrowork_panel():
                    "que venga de Agroptima. Para volver atrás, `AGROWORK_MODO = \"comparar\"`.")
     st.caption("La clave de Agrowork no caduca.")
     today = pd.Timestamp.today().date()
-    col1, col2 = st.columns(2)
-    with col1:
-        desde = st.date_input("Desde", value=pd.Timestamp(today.year, 1, 1).date(), key="agw_desde")
-    with col2:
-        hasta = st.date_input("Hasta", value=today, key="agw_hasta")
+    # Atajos, para no tener que teclear las fechas en los dos casos de siempre: la campaña
+    # en curso (lo normal para ir comprobando) y todo el histórico (la prueba de verdad).
+    _per = st.radio("Periodo", ["Campaña actual", "Todos los años", "A medida"],
+                    horizontal=True, key="agw_periodo")
+    if _per == "Campaña actual":
+        desde, hasta = pd.Timestamp(today.year, 1, 1).date(), today
+        st.caption(f"Del 01/01/{today.year} al {today:%d/%m/%Y}.")
+    elif _per == "Todos los años":
+        desde, hasta = pd.Timestamp(2015, 1, 1).date(), today
+        st.caption("Desde 2015 hasta hoy: todo lo que haya en los dos sitios.")
+    else:
+        col1, col2 = st.columns(2)
+        with col1:
+            desde = st.date_input("Desde", value=pd.Timestamp(today.year, 1, 1).date(), key="agw_desde")
+        with col2:
+            hasta = st.date_input("Hasta", value=today, key="agw_hasta")
 
     if _modo == AGROWORK_MODO_COMPARAR:
         if st.button("🔍 Comparar Agroptima y Agrowork", type="primary",
