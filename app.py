@@ -5968,7 +5968,12 @@ def render_agrowork_panel():
             "```toml\n"
             "AGROWORK_URL = \"https://nhezpzmgjqpghnedsbtd.supabase.co/functions/v1/api-exportar\"\n"
             "AGROWORK_API_KEY = \"agw_…\"\n"
-            "```"
+            "AGROWORK_MODO = \"comparar\"\n"
+            "```\n\n"
+            "**`AGROWORK_MODO` es el seguro.** Con «comparar» (lo que vale si no se pone nada) "
+            "Agrowork solo se descarga para ponerlo al lado de lo que hay: **no se toca el "
+            "histórico**, que sigue saliendo de Agroptima. Solo con «sustituir» puede reemplazar "
+            "el periodo, y entonces lo que no esté en Agrowork se borra también de Supabase."
         )
         return False
 
