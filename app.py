@@ -5733,8 +5733,17 @@ _AGW_TOLERANCIA = {"Superficie tratada ha": 0.001, "Cantidad": 0.01, "Dosis": 0.
 
 
 def _agw_texto(v):
-    """Texto comparable: sin espacios de más y sin distinguir mayúsculas."""
-    return re.sub(r"\s+", " ", str(v or "").strip()).upper()
+    """Texto comparable: sin espacios de más y sin distinguir mayúsculas.
+
+    Un hueco vacío es un hueco vacío venga como sea. Lo que llega de Supabase trae NaN y lo
+    que llega de Agrowork, cadena vacía; sin esto, `str(NaN)` daba «NAN» y los dos huecos
+    salían como una diferencia (21/12/2026: las unidades de ARACAN)."""
+    try:
+        if v is None or (not isinstance(v, (list, tuple, set, dict)) and pd.isna(v)):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return re.sub(r"\s+", " ", str(v).strip()).upper()
 
 
 def _agw_unidad(v):
@@ -5747,7 +5756,7 @@ def _agw_unidad(v):
 
 def _agw_producto(v):
     """Producto comparable: sin «(caducado)» y sin distinguir mayúsculas."""
-    t = re.sub(r"\(\s*caducad[oa]s?\s*\)", " ", str(v or ""), flags=re.I)
+    t = re.sub(r"\(\s*caducad[oa]s?\s*\)", " ", _agw_texto(v), flags=re.I)
     return _agw_texto(t)
 
 
