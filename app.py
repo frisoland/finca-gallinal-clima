@@ -5686,14 +5686,263 @@ def _supabase_borrar_actividades_obsoletas(desde, hasta, ids_validos):
     return True, f"{len(sobran) + (1 if sin_id else 0)} grupos de filas antiguas borrados"
 
 
-def sincronizar_agrowork(desde, hasta, existente=None):
-    """Descarga de Agrowork el periodo, lo sustituye en el histórico (sesión) y en Supabase.
-    No usa la interfaz: la llaman el botón y el informe diario. → (ok, mensaje, resumen)."""
+# ── Agrowork: modo de trabajo ──────────────────────────────────────────────────────
+# Mientras se comprueba que Agrowork devuelve lo mismo que Agroptima, la app NO debe
+# sustituir nada: Agroptima manda hasta que el usuario lo autorice. Por eso el modo por
+# defecto es «comparar» y hay que escribir AGROWORK_MODO = "sustituir" en los Secrets a
+# propósito para que el botón y el informe diario puedan reemplazar el histórico.
+AGROWORK_MODO_COMPARAR = "comparar"
+AGROWORK_MODO_SUSTITUIR = "sustituir"
+
+# Red de seguridad: si Agrowork devuelve menos de este porcentaje de las filas que ya hay
+# en el periodo, no se sustituye nada y se avisa. Un fallo de la otra app, una importación
+# a medias o un filtro mal puesto borrarían tratamientos de verdad.
+AGROWORK_MIN_FILAS = 0.90
+
+# Diferencias que las dos partes YA conocen y que no cuentan como fallo nuevo (21/12/2026).
+# Cuando se arreglen allí, se quitan de aquí: la lista tiene que quedarse vacía.
+AGROWORK_CONOCIDAS = [
+    {"fecha": "2021-05-19", "producto": "EXILIS",
+     "nota": "No está en Agrowork (pendiente de añadir allí)"},
+]
+
+
+def agrowork_modo():
+    """«comparar» (por defecto) o «sustituir». Sale de Secrets: AGROWORK_MODO."""
+    try:
+        _m = str(st.secrets.get("AGROWORK_MODO", "") or "").strip().lower()
+    except Exception:
+        _m = ""
+    return AGROWORK_MODO_SUSTITUIR if _m == AGROWORK_MODO_SUSTITUIR else AGROWORK_MODO_COMPARAR
+
+
+# ── Cotejo Agroptima ↔ Agrowork ────────────────────────────────────────────────────
+# Las diferencias conocidas se neutralizan AQUÍ, con reglas, en vez de tocar los datos de
+# Agrowork: sus correcciones (la variedad bien escrita, el producto renombrado) son mejores
+# que el original, y retocar los datos para que la prueba salga bien es no probar nada.
+_AGW_UNIDADES = {"ml": "cm3", "cc": "cm3", "cm³": "cm3", "cm3": "cm3",
+                 "gr": "g", "grs": "g", "g": "g", "kgs": "kg", "kg": "kg",
+                 "lt": "l", "ltr": "l", "l": "l", "hl": "hl", "ha": "ha", "%": "%"}
+# Campos que NO se comparan. Comentarios, Personal y Máquinas los arrastra
+# parse_agroptima_activities_excel con ffill de una actividad a la siguiente, así que lo
+# guardado no es fiable (1.891 de 1.988 filas salían distintas solo por eso).
+AGROWORK_NO_COMPARAR = ["Comentarios", "Personal", "Máquinas",
+                        "Campos reconocidos", "Campos no reconocidos", "ID Agroptima"]
+# Columna → cuánto se tolera (None = texto, se compara normalizado)
+_AGW_TOLERANCIA = {"Superficie tratada ha": 0.001, "Cantidad": 0.01, "Dosis": 0.001}
+
+
+def _agw_texto(v):
+    """Texto comparable: sin espacios de más y sin distinguir mayúsculas."""
+    return re.sub(r"\s+", " ", str(v or "").strip()).upper()
+
+
+def _agw_unidad(v):
+    """«ml» y «cm3» son lo mismo; «l/ha» se compara parte por parte."""
+    t = _agw_texto(v).lower().replace(" ", "")
+    if not t:
+        return ""
+    return "/".join(_AGW_UNIDADES.get(x, x) for x in t.split("/"))
+
+
+def _agw_producto(v):
+    """Producto comparable: sin «(caducado)» y sin distinguir mayúsculas."""
+    t = re.sub(r"\(\s*caducad[oa]s?\s*\)", " ", str(v or ""), flags=re.I)
+    return _agw_texto(t)
+
+
+def _agw_lista(v):
+    """Lista separada por comas → texto ordenado, para que el orden no cuente."""
+    partes = sorted({_agw_texto(x) for x in str(v or "").split(",") if str(x).strip()})
+    return ", ".join(partes)
+
+
+def _agw_valor(col, v):
+    if col in _AGW_TOLERANCIA:
+        return pd.to_numeric(v, errors="coerce")
+    if col in ("Unidad dosis", "Unidad cantidad"):
+        return _agw_unidad(v)
+    if col in ("Campos", "Cultivos / variedades Agroptima"):
+        return _agw_lista(v)
+    if col == "Producto":
+        return _agw_producto(v)   # «(caducado)» no es una diferencia: ver _agw_producto
+    return _agw_texto(v)
+
+
+def _agw_igual(col, a, b):
+    tol = _AGW_TOLERANCIA.get(col)
+    if tol is None:
+        return a == b
+    if pd.isna(a) and pd.isna(b):
+        return True
+    if pd.isna(a) or pd.isna(b):
+        return False
+    return abs(float(a) - float(b)) <= tol
+
+
+def _agw_claves(df):
+    """{clave: fila} de un histórico. La clave empareja por ACTIVIDAD y PRODUCTO:
+    fecha + campos (como conjunto) + producto. Si una actividad repitiera producto, el
+    segundo lleva un «#2» para que se empareje con su homólogo y no con el primero."""
+    fuera = {}
+    vistas = {}
+    for _, r in df.iterrows():
+        base = (str(r.get("Fecha", "")).strip(), _agw_lista(r.get("Campos")),
+                _agw_producto(r.get("Producto")))
+        vistas[base] = vistas.get(base, 0) + 1
+        clave = base if vistas[base] == 1 else base + (f"#{vistas[base]}",)
+        fuera[clave] = r
+    return fuera
+
+
+def agrowork_cotejar(historico, agrowork, desde, hasta):
+    """Compara el histórico que tenemos (Agroptima) con lo que devuelve Agrowork en el
+    mismo periodo. No cambia nada: devuelve un resumen y tres tablas."""
+    _cols = [c for c in ACTIVITY_COLUMNS if c not in AGROWORK_NO_COMPARAR]
+
+    def _periodo(df):
+        if df is None or df.empty:
+            return pd.DataFrame(columns=ACTIVITY_COLUMNS)
+        f = pd.to_datetime(df["Fecha"], errors="coerce").dt.date
+        d, h = pd.Timestamp(desde).date(), pd.Timestamp(hasta).date()
+        return df[f.notna() & (f >= d) & (f <= h)].copy()
+
+    izq, der = _agw_claves(_periodo(historico)), _agw_claves(_periodo(agrowork))
+
+    def _conocida(fila):
+        _f = str(fila.get("Fecha", "")).strip()
+        _p = _agw_producto(fila.get("Producto"))
+        for c in AGROWORK_CONOCIDAS:
+            if c["fecha"] == _f and _agw_texto(c["producto"]) in _p:
+                return c["nota"]
+        return ""
+
+    def _tabla(claves, origen):
+        filas = []
+        for k in sorted(claves, key=lambda x: (x[0], x[1], x[2])):
+            r = origen[k]
+            _n = _conocida(r)
+            filas.append({"Tipo": "Conocida" if _n else "NUEVA", "Fecha": r.get("Fecha", ""),
+                          "Campos": r.get("Campos", ""), "Producto": r.get("Producto", ""),
+                          "Dosis": r.get("Dosis", ""), "Unidad dosis": r.get("Unidad dosis", ""),
+                          "Nota": _n})
+        return pd.DataFrame(filas)
+
+    solo_izq = _tabla(set(izq) - set(der), izq)
+    solo_der = _tabla(set(der) - set(izq), der)
+
+    difs, iguales = [], 0
+    for k in sorted(set(izq) & set(der), key=lambda x: (x[0], x[1], x[2])):
+        a, b = izq[k], der[k]
+        cambios = [c for c in _cols
+                   if not _agw_igual(c, _agw_valor(c, a.get(c)), _agw_valor(c, b.get(c)))]
+        if not cambios:
+            iguales += 1
+            continue
+        for c in cambios:
+            difs.append({"Fecha": a.get("Fecha", ""), "Campos": a.get("Campos", ""),
+                         "Producto": a.get("Producto", ""), "Qué cambia": c,
+                         "En el histórico (Agroptima)": a.get(c, ""), "En Agrowork": b.get(c, "")})
+    difs = pd.DataFrame(difs)
+
+    _nuevas = (int((solo_izq["Tipo"] == "NUEVA").sum()) if not solo_izq.empty else 0) \
+            + (int((solo_der["Tipo"] == "NUEVA").sum()) if not solo_der.empty else 0) \
+            + (int(difs[["Fecha", "Campos", "Producto"]].drop_duplicates().shape[0])
+               if not difs.empty else 0)
+    resumen = {
+        "Filas en el histórico (Agroptima)": int(len(izq)),
+        "Filas en Agrowork": int(len(der)),
+        "Coinciden del todo": int(iguales),
+        "Solo en el histórico": int(len(solo_izq)),
+        "Solo en Agrowork": int(len(solo_der)),
+        "Con diferencias": int(difs["Producto"].count()) if not difs.empty else 0,
+        "Diferencias NUEVAS": _nuevas,
+    }
+    return resumen, solo_izq, solo_der, difs
+
+
+def render_agrowork_cotejo(desde, hasta):
+    """Pantalla del cotejo. No toca el histórico ni Supabase."""
+    nuevo, err = agrowork_descargar(desde, hasta)
+    if err:
+        st.error(err)
+        return
+    historico = st.session_state.get("activities_df", pd.DataFrame(columns=ACTIVITY_COLUMNS))
+    resumen, solo_izq, solo_der, difs = agrowork_cotejar(historico, nuevo, desde, hasta)
+
+    if resumen["Diferencias NUEVAS"] == 0:
+        st.success(f"✅ Del {pd.Timestamp(desde):%d/%m/%Y} al {pd.Timestamp(hasta):%d/%m/%Y}: "
+                   f"**{resumen['Coinciden del todo']} tratamientos coinciden** y no hay ninguna "
+                   "diferencia nueva. Las conocidas están abajo marcadas como tales.")
+    else:
+        st.warning(f"⚠️ Hay **{resumen['Diferencias NUEVAS']} diferencias nuevas** (sin contar las "
+                   "ya conocidas). Mientras las haya, Agroptima sigue siendo la fuente buena.")
+    c = st.columns(4)
+    c[0].metric("Coinciden", resumen["Coinciden del todo"])
+    c[1].metric("Solo en el histórico", resumen["Solo en el histórico"])
+    c[2].metric("Solo en Agrowork", resumen["Solo en Agrowork"])
+    c[3].metric("Con diferencias", resumen["Con diferencias"])
+    st.caption(f"Histórico (Agroptima): {resumen['Filas en el histórico (Agroptima)']} filas · "
+               f"Agrowork: {resumen['Filas en Agrowork']} filas.")
+
+    if not solo_izq.empty:
+        st.markdown("**🟠 Están en el histórico de Agroptima y NO en Agrowork**")
+        st_tabla(solo_izq, use_container_width=True, hide_index=True)
+    if not solo_der.empty:
+        st.markdown("**🔵 Están en Agrowork y NO en el histórico**")
+        st_tabla(solo_der, use_container_width=True, hide_index=True)
+    if not difs.empty:
+        st.markdown("**🟡 Están en las dos, pero con algo distinto**")
+        st_tabla(difs, use_container_width=True, hide_index=True)
+    if solo_izq.empty and solo_der.empty and difs.empty:
+        st.caption("No hay nada que enseñar: las dos listas son idénticas en ese periodo.")
+
+    with st.expander("📏 Cómo se comparan (y qué se deja fuera)"):
+        st.markdown(
+            "Cada tratamiento se empareja por **fecha + campos + producto**, no por el número "
+            "de fila, porque los dos sistemas numeran distinto.\n\n"
+            "**Se comparan:** campos, superficie tratada, trabajo, producto, cantidad, dosis, "
+            "sus unidades y las variedades.\n\n"
+            "**No se comparan:** comentarios, personal y máquinas. El Excel de Agroptima deja esas "
+            "casillas vacías en las filas de continuación y nuestro lector las rellena con las de "
+            "la fila anterior, así que una actividad sin comentario hereda el de la anterior. Lo "
+            "guardado no es fiable ahí (es un fallo nuestro, apuntado para arreglar).\n\n"
+            "**Diferencias que no cuentan**, porque son la misma cosa escrita de otra forma: "
+            "mayúsculas y minúsculas; «ml» y «cm3»; el orden de los campos o las variedades; "
+            "«(caducado)» añadido al nombre de un producto; y la superficie hasta 0,001 ha "
+            "(10 m²), la cantidad hasta 0,01 y la dosis hasta 0,001.\n\n"
+            "**Diferencias ya conocidas** (salen marcadas como «Conocida» y no cuentan como "
+            "fallo nuevo): " + ("; ".join(f"{c['producto']} del {c['fecha']} — {c['nota']}"
+                                          for c in AGROWORK_CONOCIDAS) or "ninguna") + ".")
+
+
+def sincronizar_agrowork(desde, hasta, existente=None, forzar=False):
+    """Descarga de Agrowork el periodo, lo SUSTITUYE en el histórico (sesión) y en Supabase.
+    No usa la interfaz: la llaman el botón y el informe diario. → (ok, mensaje, resumen).
+
+    Dos frenos, mientras Agroptima siga siendo la fuente buena:
+      · solo sustituye si AGROWORK_MODO = "sustituir" (por defecto se compara, no se toca nada);
+      · y si Agrowork trae muchas menos filas de las que hay, se planta y avisa (`forzar=True`
+        lo salta, para cuando el usuario lo vea en pantalla y lo acepte)."""
+    if agrowork_modo() != AGROWORK_MODO_SUSTITUIR:
+        return False, ("Agrowork está en modo COMPARAR: no se ha tocado nada. Para que sustituya "
+                       "el histórico, añade AGROWORK_MODO = \"sustituir\" en Secrets."), {}
     nuevo, err = agrowork_descargar(desde, hasta)
     if err:
         return False, err, {}
     if existente is None:
         existente = st.session_state.get("activities_df", pd.DataFrame(columns=ACTIVITY_COLUMNS))
+    _habia = 0
+    if existente is not None and not existente.empty:
+        _f = pd.to_datetime(existente["Fecha"], errors="coerce").dt.date
+        _d, _h = pd.Timestamp(desde).date(), pd.Timestamp(hasta).date()
+        _habia = int(((_f >= _d) & (_f <= _h)).sum())
+    if not forzar and _habia and len(nuevo) < AGROWORK_MIN_FILAS * _habia:
+        _f1 = "1 fila" if len(nuevo) == 1 else f"{len(nuevo)} filas"
+        return False, (f"Agrowork devuelve {_f1} para ese periodo y en el histórico hay "
+                       f"{_habia}. No se ha tocado nada, por si falta algo allí. Revisa el "
+                       "cotejo; si de verdad quieres sustituirlo, confírmalo en pantalla."), {
+                   "Filas de Agrowork": int(len(nuevo)), "Filas que había": _habia}
     merged, quitadas = agrowork_reemplazar_periodo(existente, nuevo, desde, hasta)
     st.session_state.activities_df = merged
     resumen = {"Filas de Agrowork": int(len(nuevo)), "Filas sustituidas": quitadas, "Total en el histórico": int(len(merged))}
@@ -5723,21 +5972,46 @@ def render_agrowork_panel():
         )
         return False
 
-    st.caption("La clave de Agrowork no caduca. El periodo elegido se sustituye entero por lo que hay en "
-               "Agrowork: lo cambiado se actualiza y lo borrado allí desaparece aquí.")
+    _modo = agrowork_modo()
+    if _modo == AGROWORK_MODO_COMPARAR:
+        st.info("🔍 **Modo comparar.** Agrowork se descarga y se pone al lado de lo que hay, pero "
+                "**no se toca nada**: la fuente buena sigue siendo Agroptima. Cuando el cotejo no "
+                "saque diferencias nuevas durante una temporada, se cambia a modo sustituir "
+                "escribiendo `AGROWORK_MODO = \"sustituir\"` en los Secrets.")
+    else:
+        st.warning("⚠️ **Modo sustituir.** El periodo elegido se sustituye entero por lo que haya "
+                   "en Agrowork: lo que no esté allí **se borra aquí y en Supabase**, incluido lo "
+                   "que venga de Agroptima. Para volver atrás, `AGROWORK_MODO = \"comparar\"`.")
+    st.caption("La clave de Agrowork no caduca.")
     today = pd.Timestamp.today().date()
     col1, col2 = st.columns(2)
     with col1:
         desde = st.date_input("Desde", value=pd.Timestamp(today.year, 1, 1).date(), key="agw_desde")
     with col2:
         hasta = st.date_input("Hasta", value=today, key="agw_hasta")
-    if st.button("⬇️ Descargar actuaciones de Agrowork", type="primary",
+
+    if _modo == AGROWORK_MODO_COMPARAR:
+        if st.button("🔍 Comparar Agroptima y Agrowork", type="primary",
+                     use_container_width=True, key="agw_cotejar"):
+            if desde > hasta:
+                st.error("La fecha «Desde» es posterior a «Hasta».")
+                return True
+            with st.spinner(f"Pidiendo a Agrowork el periodo ({desde} → {hasta})…"):
+                render_agrowork_cotejo(desde, hasta)
+        return True
+
+    _forzar = st.checkbox("Sustituir aunque Agrowork traiga muchas menos filas de las que hay",
+                          key="agw_forzar",
+                          help="La app se planta si Agrowork devuelve menos del 90 % de las filas "
+                               "del periodo, por si allí falta algo. Marca esto solo si has mirado "
+                               "el cotejo y sabes que la diferencia es correcta.")
+    if st.button("⬇️ Descargar y SUSTITUIR el periodo con Agrowork", type="primary",
                  use_container_width=True, key="agw_descargar"):
         if desde > hasta:
             st.error("La fecha «Desde» es posterior a «Hasta».")
             return True
         with st.spinner(f"Descargando de Agrowork ({desde} → {hasta})…"):
-            ok, msg, resumen = sincronizar_agrowork(desde, hasta)
+            ok, msg, resumen = sincronizar_agrowork(desde, hasta, forzar=_forzar)
         if ok:
             st.success(f"✅ {resumen.get('Filas de Agrowork', 0)} filas de tratamientos de Agrowork · "
                        f"{resumen.get('Filas sustituidas', 0)} filas del periodo sustituidas · "
