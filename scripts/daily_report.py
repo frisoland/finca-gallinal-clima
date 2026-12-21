@@ -472,6 +472,18 @@ def main():
                 activities = _a
         except Exception as _e:
             print(f"  (fallback actuaciones falló: {_e})")
+    # Agrowork: antes del informe, trae los tratamientos de los últimos 365 días y los guarda
+    # en Supabase (sustituye el periodo: lo cambiado se actualiza y lo borrado desaparece).
+    # Si falla, el informe sigue con lo que ya había.
+    try:
+        if app.agrowork_is_configured():
+            _hoy = pd.Timestamp.today().normalize()
+            _ok, _msg, _res = app.sincronizar_agrowork(_hoy - pd.Timedelta(days=365), _hoy, existente=activities)
+            print(f"  Agrowork → {'OK' if _ok else 'ERROR'} · {_res} · {_msg}")
+            if _ok:
+                activities = ss.get("activities_df", activities)
+    except Exception as _e:
+        print(f"  (sincronización con Agrowork falló: {_e})")
     if (traps is None or traps.empty) or (biofix is None or biofix.empty):
         try:
             _t, _b, _d, _ = app.load_carpocapsa_snapshot_from_supabase()

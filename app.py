@@ -5568,6 +5568,186 @@ def agroptima_download_excel(headers, products, start_date, end_date, pre_season
     return None, f"Tiempo de espera agotado. Último estado: {last_status}"
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# AGROWORK · API de lectura (sustituye a la sesión web de Agroptima)
+# ══════════════════════════════════════════════════════════════════════════════
+# Agrowork es ahora la fuente de las actuaciones. Su API devuelve los tratamientos con las
+# mismas columnas que el Excel de Agroptima, un ID por fila («4383885», «4383885-2»… para las
+# que vienen de Agroptima; «AGW-<id>-1»… para las nuevas). Al descargar un periodo, ese
+# periodo se SUSTITUYE entero por lo de Agrowork: lo cambiado se actualiza y lo borrado en
+# Agrowork desaparece también aquí, sin duplicados.
+# Secrets: AGROWORK_URL (…/functions/v1/api-exportar) y AGROWORK_API_KEY (agw_…), que se
+# crea en Agrowork → Ajustes → Integraciones.
+
+def agrowork_config():
+    try:
+        url = str(st.secrets.get("AGROWORK_URL", "") or "").strip().rstrip("/")
+        clave = str(st.secrets.get("AGROWORK_API_KEY", "") or "").strip()
+    except Exception:
+        url, clave = "", ""
+    return url, clave
+
+
+def agrowork_is_configured():
+    url, clave = agrowork_config()
+    return bool(url and clave)
+
+
+def agrowork_descargar(desde, hasta):
+    """Tratamientos fitosanitarios de Agrowork entre dos fechas → (DataFrame, error)."""
+    url, clave = agrowork_config()
+    if not (url and clave):
+        return None, "Falta AGROWORK_URL o AGROWORK_API_KEY en Secrets."
+    try:
+        r = requests.get(
+            f"{url}/tratamientos",
+            params={"desde": pd.Timestamp(desde).date().isoformat(), "hasta": pd.Timestamp(hasta).date().isoformat()},
+            headers={"X-Api-Key": clave},
+            timeout=90,
+        )
+    except Exception as e:
+        return None, f"No se pudo conectar con Agrowork: {e}"
+    try:
+        datos = r.json()
+    except Exception:
+        datos = {}
+    if r.status_code != 200:
+        motivo = datos.get("error") if isinstance(datos, dict) else None
+        if r.status_code == 401:
+            motivo = (motivo or "Clave no válida.") + " Revisa AGROWORK_API_KEY (o genera otra en Agrowork → Ajustes → Integraciones)."
+        return None, f"Agrowork respondió {r.status_code}: {motivo or r.text[:200]}"
+
+    df = pd.DataFrame(datos.get("filas") or [])
+    for col in ACTIVITY_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    if df.empty:
+        return df[ACTIVITY_COLUMNS], None
+
+    validos = set(get_fields_base_df()["Campo"].tolist())
+    campos = df["Campos"].fillna("").astype(str).map(lambda t: [c.strip() for c in t.split(",") if c.strip()])
+    df["Campos reconocidos"] = campos.map(lambda l: ", ".join(c for c in l if c in validos))
+    df["Campos no reconocidos"] = campos.map(lambda l: ", ".join(c for c in l if c not in validos))
+    for col in ["Superficie tratada ha", "Cantidad", "Dosis"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    for col in ACTIVITY_COLUMNS:
+        if col not in ["Superficie tratada ha", "Cantidad", "Dosis"]:
+            df[col] = df[col].fillna("").astype(str)
+    return df[ACTIVITY_COLUMNS].copy(), None
+
+
+def agrowork_reemplazar_periodo(existente, nuevo, desde, hasta):
+    """Quita del histórico lo que cae entre desde y hasta y pone lo de Agrowork.
+    Devuelve (DataFrame, filas quitadas)."""
+    base = existente if existente is not None else pd.DataFrame(columns=ACTIVITY_COLUMNS)
+    base = base.copy()
+    if base.empty:
+        fuera = base
+    else:
+        fechas = pd.to_datetime(base["Fecha"], errors="coerce").dt.date
+        d, h = pd.Timestamp(desde).date(), pd.Timestamp(hasta).date()
+        fuera = base[fechas.isna() | (fechas < d) | (fechas > h)]
+    merged, _stats = merge_activities_history(fuera, nuevo, "update_by_id")
+    return merged, int(len(base) - len(fuera))
+
+
+def _supabase_borrar_actividades_obsoletas(desde, hasta, ids_validos):
+    """Borra de la tabla de Supabase las filas del periodo cuyo id_agroptima ya no está en
+    Agrowork (borradas allí, o filas antiguas sin ID real)."""
+    endpoint = supabase_table_url(SUPABASE_ACTIVITIES_TABLE)
+    headers = supabase_headers()
+    d, h = pd.Timestamp(desde).date().isoformat(), pd.Timestamp(hasta).date().isoformat()
+    r = requests.get(
+        endpoint, headers=headers, timeout=60,
+        params=[("select", "id_agroptima"), ("fecha", f"gte.{d}"), ("fecha", f"lte.{h}"), ("limit", "100000")],
+    )
+    if r.status_code != 200:
+        return False, f"No se pudo leer el periodo en Supabase: {r.status_code} · {r.text[:300]}"
+    actuales = {str(x.get("id_agroptima") or "") for x in r.json()}
+    sobran = sorted(i for i in actuales if i and i not in ids_validos)
+    sin_id = "" in actuales
+    borrar_headers = headers.copy()
+    borrar_headers["Prefer"] = "return=minimal"
+
+    def _lista(ids):
+        return "(" + ",".join('"' + i.replace("\\", "\\\\").replace('"', '\\"') + '"' for i in ids) + ")"
+
+    for i in range(0, len(sobran), 50):
+        rr = _escribir_http("delete", endpoint, headers=borrar_headers, timeout=60,
+                            params=[("id_agroptima", f"in.{_lista(sobran[i:i + 50])}"),
+                                    ("fecha", f"gte.{d}"), ("fecha", f"lte.{h}")])
+        if rr.status_code not in (200, 204):
+            return False, f"No se pudieron borrar filas antiguas: {rr.status_code} · {rr.text[:300]}"
+    if sin_id:
+        rr = _escribir_http("delete", endpoint, headers=borrar_headers, timeout=60,
+                            params=[("id_agroptima", "is.null"), ("fecha", f"gte.{d}"), ("fecha", f"lte.{h}")])
+        if rr.status_code not in (200, 204):
+            return False, f"No se pudieron borrar filas sin ID: {rr.status_code} · {rr.text[:300]}"
+    return True, f"{len(sobran) + (1 if sin_id else 0)} grupos de filas antiguas borrados"
+
+
+def sincronizar_agrowork(desde, hasta, existente=None):
+    """Descarga de Agrowork el periodo, lo sustituye en el histórico (sesión) y en Supabase.
+    No usa la interfaz: la llaman el botón y el informe diario. → (ok, mensaje, resumen)."""
+    nuevo, err = agrowork_descargar(desde, hasta)
+    if err:
+        return False, err, {}
+    if existente is None:
+        existente = st.session_state.get("activities_df", pd.DataFrame(columns=ACTIVITY_COLUMNS))
+    merged, quitadas = agrowork_reemplazar_periodo(existente, nuevo, desde, hasta)
+    st.session_state.activities_df = merged
+    resumen = {"Filas de Agrowork": int(len(nuevo)), "Filas sustituidas": quitadas, "Total en el histórico": int(len(merged))}
+    if not supabase_is_configured():
+        return True, "Descargado (Supabase no configurado: no se ha guardado).", resumen
+    ok, msg = upsert_activities_to_supabase(merged)
+    if not ok:
+        return False, msg, resumen
+    ids = {r["id_agroptima"] for r in activities_dataframe_for_supabase(merged) if r.get("id_agroptima")}
+    ok, msg2 = _supabase_borrar_actividades_obsoletas(desde, hasta, ids)
+    if not ok:
+        return False, msg2, resumen
+    return True, f"{msg} {msg2}.", resumen
+
+
+def render_agrowork_panel():
+    """Descarga de actuaciones desde Agrowork (con clave de integración, sin cookies)."""
+    st.markdown("### 🌱 Descargar actuaciones de Agrowork")
+    if not agrowork_is_configured():
+        st.info(
+            "Para descargar las actuaciones de **Agrowork**, crea una clave en Agrowork → Ajustes → "
+            "Integraciones (permiso «Tratamientos») y añade en **Secrets** de Streamlit:\n\n"
+            "```toml\n"
+            "AGROWORK_URL = \"https://nhezpzmgjqpghnedsbtd.supabase.co/functions/v1/api-exportar\"\n"
+            "AGROWORK_API_KEY = \"agw_…\"\n"
+            "```"
+        )
+        return False
+
+    st.caption("La clave de Agrowork no caduca. El periodo elegido se sustituye entero por lo que hay en "
+               "Agrowork: lo cambiado se actualiza y lo borrado allí desaparece aquí.")
+    today = pd.Timestamp.today().date()
+    col1, col2 = st.columns(2)
+    with col1:
+        desde = st.date_input("Desde", value=pd.Timestamp(today.year, 1, 1).date(), key="agw_desde")
+    with col2:
+        hasta = st.date_input("Hasta", value=today, key="agw_hasta")
+    if st.button("⬇️ Descargar actuaciones de Agrowork", type="primary",
+                 use_container_width=True, key="agw_descargar"):
+        if desde > hasta:
+            st.error("La fecha «Desde» es posterior a «Hasta».")
+            return True
+        with st.spinner(f"Descargando de Agrowork ({desde} → {hasta})…"):
+            ok, msg, resumen = sincronizar_agrowork(desde, hasta)
+        if ok:
+            st.success(f"✅ {resumen.get('Filas de Agrowork', 0)} filas de tratamientos de Agrowork · "
+                       f"{resumen.get('Filas sustituidas', 0)} filas del periodo sustituidas · "
+                       f"{resumen.get('Total en el histórico', 0)} en total.")
+            st.caption(f"☁️ {msg}")
+        else:
+            st.error(msg)
+    return True
+
+
 def render_agroptima_panel():
     """Panel de importación directa desde Agroptima."""
     st.markdown("### 🌿 Importar actuaciones directamente desde Agroptima")
@@ -5681,7 +5861,11 @@ def render_agroptima_panel():
 def activities_tab():
     st.subheader("Actuaciones Agroptima")
 
-    render_agroptima_panel()
+    if render_agrowork_panel():
+        if st.checkbox("Mostrar también la descarga antigua de Agroptima (con cookies)", key="agw_ver_agroptima"):
+            render_agroptima_panel()
+    else:
+        render_agroptima_panel()
 
     st.divider()
 
