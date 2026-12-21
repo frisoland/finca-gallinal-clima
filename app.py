@@ -5701,10 +5701,10 @@ AGROWORK_MIN_FILAS = 0.90
 
 # Diferencias que las dos partes YA conocen y que no cuentan como fallo nuevo (21/12/2026).
 # Cuando se arreglen allí, se quitan de aquí: la lista tiene que quedarse vacía.
-AGROWORK_CONOCIDAS = [
-    {"fecha": "2021-05-19", "producto": "EXILIS",
-     "nota": "No está en Agrowork (pendiente de añadir allí)"},
-]
+# (El EXILIS del 19/05/2021 ya está en Agrowork desde el 21/12/2026: estaba «planificada»
+# allí y por eso la API no la mandaba. La lista vuelve a estar vacía, que es como tiene que
+# quedarse: cada vez que aparezca algo aquí, es que hay algo que arreglar en algún lado.)
+AGROWORK_CONOCIDAS = []
 
 
 def agrowork_modo():
