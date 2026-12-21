@@ -5707,6 +5707,23 @@ AGROWORK_MIN_FILAS = 0.90
 AGROWORK_CONOCIDAS = []
 
 
+def agrowork_fecha_corte():
+    """El día en que Agrowork pasa a mandar, o None si aún no hay cambio.
+
+    Sale de Secrets (AGROWORK_DESDE = "2027-01-01"). Lo anterior a esa fecha es el histórico
+    de Agroptima y no se toca nunca: ni el botón ni el informe diario pueden sustituirlo,
+    aunque se les pida un periodo más largo. Así el cambio de sistema no puede llevarse por
+    delante años de actuaciones ya cerradas."""
+    try:
+        _d = str(st.secrets.get("AGROWORK_DESDE", "") or "").strip()
+    except Exception:
+        _d = ""
+    if not _d:
+        return None
+    _t = pd.to_datetime(_d, errors="coerce")
+    return None if pd.isna(_t) else _t.normalize().date()
+
+
 def agrowork_modo():
     """«comparar» (por defecto) o «sustituir». Sale de Secrets: AGROWORK_MODO."""
     try:
@@ -5936,6 +5953,9 @@ def sincronizar_agrowork(desde, hasta, existente=None, forzar=False):
     if agrowork_modo() != AGROWORK_MODO_SUSTITUIR:
         return False, ("Agrowork está en modo COMPARAR: no se ha tocado nada. Para que sustituya "
                        "el histórico, añade AGROWORK_MODO = \"sustituir\" en Secrets."), {}
+    _corte = agrowork_fecha_corte()
+    if _corte is not None and pd.Timestamp(desde).date() < _corte:
+        desde = _corte   # lo anterior al cambio es de Agroptima y no se toca
     nuevo, err = agrowork_descargar(desde, hasta)
     if err:
         return False, err, {}
@@ -5978,6 +5998,7 @@ def render_agrowork_panel():
             "AGROWORK_URL = \"https://nhezpzmgjqpghnedsbtd.supabase.co/functions/v1/api-exportar\"\n"
             "AGROWORK_API_KEY = \"agw_…\"\n"
             "AGROWORK_MODO = \"comparar\"\n"
+            "AGROWORK_DESDE = \"2027-01-01\"   # el día que empieces a usar Agrowork a diario\n"
             "```\n\n"
             "**`AGROWORK_MODO` es el seguro.** Con «comparar» (lo que vale si no se pone nada) "
             "Agrowork solo se descarga para ponerlo al lado de lo que hay: **no se toca el "
@@ -6000,9 +6021,17 @@ def render_agrowork_panel():
     today = pd.Timestamp.today().date()
     # Atajos, para no tener que teclear las fechas en los dos casos de siempre: la campaña
     # en curso (lo normal para ir comprobando) y todo el histórico (la prueba de verdad).
-    _per = st.radio("Periodo", ["Campaña actual", "Todos los años", "A medida"],
-                    horizontal=True, key="agw_periodo")
-    if _per == "Campaña actual":
+    _corte = agrowork_fecha_corte()
+    if _corte is not None:
+        st.caption(f"📌 **Agrowork manda desde el {_corte:%d/%m/%Y}.** Lo anterior es el "
+                   "histórico de Agroptima y no se toca, ni aunque se pida un periodo más largo.")
+    _opciones = (["Desde el cambio"] if _corte is not None else []) + \
+                ["Campaña actual", "Todos los años", "A medida"]
+    _per = st.radio("Periodo", _opciones, horizontal=True, key="agw_periodo")
+    if _per == "Desde el cambio":
+        desde, hasta = _corte, today
+        st.caption(f"Del {_corte:%d/%m/%Y} a hoy: lo que de verdad hay que vigilar a diario.")
+    elif _per == "Campaña actual":
         desde, hasta = pd.Timestamp(today.year, 1, 1).date(), today
         st.caption(f"Del 01/01/{today.year} al {today:%d/%m/%Y}.")
     elif _per == "Todos los años":
