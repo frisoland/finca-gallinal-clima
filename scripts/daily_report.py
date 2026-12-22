@@ -519,6 +519,22 @@ def main():
     # ── Zona Río: su histórico va APARTE (no se mezcla con el de la Nave) ─────
     refresh_rio_data(app)
 
+    # ── Lluvia prestada: el pluviómetro de la Nave está averiado ──────────────
+    # El snapshot que se acaba de subir a Supabase lleva lo que midió el sensor. De aquí
+    # en adelante el informe calcula con la lluvia del sensor del Río (ver app.py).
+    try:
+        ss["history_sensor_df"] = history
+        history = app.lluvia_prestada_aplicar(history)
+        ss["history_df"] = history
+        if app.lluvia_prestada_ventana() is not None:
+            print(f"  Lluvia prestada del sensor del Río (desde "
+                  f"{app.LLUVIA_PRESTADA_DESDE:%d/%m/%Y}): "
+                  f"{history.attrs.get('lluvia_prestada_horas', 0)} horas · "
+                  f"{history.attrs.get('lluvia_prestada_mm_sensor', 0):.1f} mm medidos por la "
+                  f"Nave → {history.attrs.get('lluvia_prestada_mm', 0):.1f} mm del Río.")
+    except Exception as _e:
+        print(f"  (la lluvia prestada no se pudo aplicar: {_e})")
+
     # ── Descarga automática de RIEGO desde VEGGA (actualiza irrigation_log) ────
     refresh_vegga_irrigation(app)
 

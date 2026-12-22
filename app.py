@@ -3711,6 +3711,12 @@ def copia_de_seguridad_datos(dados=None):
             except Exception:
                 df = pd.DataFrame()
         out[fichero] = df
+    # El clima de la copia es el del SENSOR, no el de los cálculos: una copia de
+    # seguridad tiene que poder restaurar el histórico tal cual se midió.
+    try:
+        out["clima_historico.csv"] = lluvia_prestada_devolver(out["clima_historico.csv"])
+    except Exception:
+        pass
     try:
         out["catalogo_fungicidas.csv"] = treatment_catalog_to_dataframe(get_treatment_product_catalog())
     except Exception:
@@ -3829,6 +3835,162 @@ def historico_de_campo(campo, rio_desde=None):
                           st.session_state.get("history_df", pd.DataFrame(columns=CANONICAL_COLUMNS)),
                           st.session_state.get("history_rio_df", pd.DataFrame(columns=CANONICAL_COLUMNS)),
                           rio_desde=rio_desde)
+
+
+# ── Lluvia prestada: cuando un pluviómetro deja de registrar ──────────────────
+# 22/12/2026. El pluviómetro de la Nave (RC0028091) se atascó. Medido contra el sensor del
+# Río, que mide lo mismo a 3 km: en junio-agosto los dos coincidían al 3 % (69,7 mm frente
+# a 71,7), en septiembre la Nave empezó a quedarse corta (−19 %), octubre −17 %, noviembre
+# −21 %, y del 16 al 22 de diciembre registró 2,5 mm de los 74,7 del Río (el día 20 recogió
+# 2,5 de 37,1). El resto del aparato funciona: temperatura y humedad siguen llegando con
+# normalidad. Un pluviómetro de balancín que se va atascando con la caída de la hoja da
+# exactamente esta curva: primero mide de menos, luego no mide.
+#
+# Mientras no se limpie, la lluvia de la Nave la pone el sensor del Río. No es un invento:
+# es el mismo dato con el que ya se calculan Viaducto, Campazón y Los Pinos 1-5, y en
+# verano, con los dos limpios, coincidían al 3 %. Por eso se toma TAL CUAL, sin corregir
+# por un supuesto efecto del sitio: ese efecto, si existiera, sería de ese 3 %.
+#
+# ⚠️ REGLA: el préstamo vive SOLO en los cálculos.
+#   · `history_sensor_df` = lo que midió cada sensor. Es lo que se sube a Supabase
+#     (lluvia_prestada_devolver, dentro de upload_climate_snapshot_to_supabase) y lo que
+#     se descarga en CSV. Así, dentro de dos años, nadie se encuentra en el histórico una
+#     lluvia que ese pluviómetro nunca midió.
+#   · `history_df` = lo mismo con la lluvia prestada. Es con lo que calcula la app.
+#   · El bloque «Nave vs Río» del Comparador y la tabla de calidad del dato comparan los
+#     datos CRUDOS: si comparasen lo prestado saldría cero diferencia y el fallo quedaría
+#     tapado justo en la pantalla que sirve para detectarlo.
+# El día que se limpie el pluviómetro: poner la fecha en LLUVIA_PRESTADA_HASTA (o
+# LLUVIA_PRESTADA_ACTIVA = False si el aparato nunca falló de verdad).
+LLUVIA_PRESTADA_ACTIVA = True
+LLUVIA_PRESTADA_DESDE  = pd.Timestamp("2026-09-01")
+LLUVIA_PRESTADA_HASTA  = None      # None = sigue abierto
+LLUVIA_PRESTADA_MOTIVO = ("su pluviómetro se atascó: del 16 al 22 de diciembre registró "
+                          "2,5 mm de los 74,7 que recogió el del Río")
+
+
+def lluvia_prestada_ventana():
+    """(desde, hasta) del préstamo de lluvia, o None si no hay ninguno activo."""
+    if not LLUVIA_PRESTADA_ACTIVA:
+        return None
+    desde = pd.Timestamp(LLUVIA_PRESTADA_DESDE).normalize()
+    if LLUVIA_PRESTADA_HASTA is None:
+        hasta = pd.Timestamp("2100-01-01")
+    else:
+        hasta = pd.Timestamp(LLUVIA_PRESTADA_HASTA).normalize() + pd.Timedelta(hours=23, minutes=59)
+    return (desde, hasta) if hasta > desde else None
+
+
+def lluvia_prestada_aplicar(nave, rio=None):
+    """El histórico de la Nave con la lluvia del sensor del Río en el tramo averiado.
+
+    Solo toca `lluvia_mm`, y solo en las horas en que el Río tiene dato: temperatura,
+    humedad, viento, radiación y hoja mojada siguen siendo de la Nave. Si no hay préstamo
+    activo o no hay datos del Río, devuelve el mismo objeto sin tocar nada."""
+    v = lluvia_prestada_ventana()
+    if v is None or nave is None or not isinstance(nave, pd.DataFrame) or nave.empty:
+        return nave
+    if "fecha_hora" not in nave.columns or "lluvia_mm" not in nave.columns:
+        return nave
+    if rio is None:
+        rio = st.session_state.get("history_rio_df", pd.DataFrame(columns=CANONICAL_COLUMNS))
+    if rio is None or not isinstance(rio, pd.DataFrame) or rio.empty or "lluvia_mm" not in rio.columns:
+        return nave
+    desde, hasta = v
+    r = rio[["fecha_hora", "lluvia_mm"]].copy()
+    r["fecha_hora"] = pd.to_datetime(r["fecha_hora"], errors="coerce")
+    r = r.dropna(subset=["fecha_hora"]).drop_duplicates("fecha_hora", keep="last")
+    mapa = pd.to_numeric(r.set_index("fecha_hora")["lluvia_mm"], errors="coerce").dropna()
+    if mapa.empty:
+        return nave
+    out = nave.copy()
+    _fh = pd.to_datetime(out["fecha_hora"], errors="coerce")
+    prestada = _fh.map(mapa)
+    usar = _fh.between(desde, hasta) & prestada.notna()
+    if not bool(usar.any()):
+        return nave
+    _antes = pd.to_numeric(out.loc[usar, "lluvia_mm"], errors="coerce").fillna(0).sum()
+    out.loc[usar, "lluvia_mm"] = prestada[usar].astype(float).to_numpy()
+    out.attrs.update(lluvia_prestada_horas=int(usar.sum()),
+                     lluvia_prestada_mm=float(prestada[usar].sum()),
+                     lluvia_prestada_mm_sensor=float(_antes),
+                     lluvia_prestada_desde=desde, lluvia_prestada_hasta=hasta)
+    return out
+
+
+def lluvia_prestada_devolver(df):
+    """Deshace el préstamo: devuelve la lluvia tal cual la midió el pluviómetro de la Nave.
+
+    Se llama antes de GUARDAR o DESCARGAR, para que fuera de los cálculos no salga nunca
+    una lluvia que ese sensor no midió. Los valores reales salen de `history_sensor_df`,
+    que se escribe siempre a la vez que `history_df` (set_history_nave)."""
+    if lluvia_prestada_ventana() is None or df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return df
+    if "fecha_hora" not in df.columns or "lluvia_mm" not in df.columns:
+        return df
+    raw = st.session_state.get("history_sensor_df")
+    if raw is None or not isinstance(raw, pd.DataFrame) or raw.empty or "lluvia_mm" not in raw.columns:
+        return df
+    r = raw[["fecha_hora", "lluvia_mm"]].copy()
+    r["fecha_hora"] = pd.to_datetime(r["fecha_hora"], errors="coerce")
+    r = r.dropna(subset=["fecha_hora"]).drop_duplicates("fecha_hora", keep="last")
+    mapa = pd.to_numeric(r.set_index("fecha_hora")["lluvia_mm"], errors="coerce")
+    out = df.copy()
+    _fh = pd.to_datetime(out["fecha_hora"], errors="coerce")
+    real = _fh.map(mapa)
+    # Solo donde el sensor tiene dato propio: una hora que aún no esté en el crudo se deja
+    # como está (vendrá de una descarga recién hecha, con su dato real).
+    usar = real.notna()
+    if bool(usar.any()):
+        out.loc[usar, "lluvia_mm"] = real[usar].astype(float).to_numpy()
+    return out
+
+
+def set_history_nave(df):
+    """ÚNICA puerta de entrada del histórico de la Nave a la sesión.
+
+    Deja el dato de los sensores en `history_sensor_df` y el de los cálculos (con la
+    lluvia prestada, si la hay) en `history_df`. Cualquier código nuevo que escriba
+    directamente en `history_df` se saltaría el préstamo."""
+    st.session_state["history_sensor_df"] = df
+    st.session_state["history_df"] = lluvia_prestada_aplicar(df)
+
+
+def refrescar_lluvia_prestada():
+    """Vuelve a aplicar el préstamo, p. ej. en cuanto llega el histórico del Río."""
+    raw = st.session_state.get("history_sensor_df")
+    if raw is None or not isinstance(raw, pd.DataFrame) or raw.empty:
+        raw = st.session_state.get("history_df")
+        if raw is None or not isinstance(raw, pd.DataFrame) or raw.empty:
+            return
+        st.session_state["history_sensor_df"] = raw
+    st.session_state["history_df"] = lluvia_prestada_aplicar(raw)
+
+
+def history_sensor():
+    """El histórico de la Nave tal cual lo midieron los sensores, sin préstamo."""
+    raw = st.session_state.get("history_sensor_df")
+    if raw is None or not isinstance(raw, pd.DataFrame) or raw.empty:
+        return st.session_state.get("history_df", pd.DataFrame(columns=CANONICAL_COLUMNS))
+    return raw
+
+
+def lluvia_prestada_aviso(corto=False):
+    """La frase que lo cuenta en pantalla. Vacía si no hay préstamo."""
+    v = lluvia_prestada_ventana()
+    if v is None:
+        return ""
+    desde, _ = v
+    _hasta = ("" if LLUVIA_PRESTADA_HASTA is None
+              else f" hasta el {pd.Timestamp(LLUVIA_PRESTADA_HASTA):%d/%m/%Y}")
+    if corto:
+        return (f"🌧️ La lluvia de la {ZONA_NAVE} la da el sensor «Gallinal Los Pinos» "
+                f"(vega del Aboño) desde el {desde:%d/%m/%Y}{_hasta}: su pluviómetro está "
+                f"averiado.")
+    return (f"🌧️ **La lluvia de la {ZONA_NAVE} la está dando el sensor «Gallinal Los Pinos» "
+            f"({ZONA_RIO})** desde el {desde:%d/%m/%Y}{_hasta}, porque {LLUVIA_PRESTADA_MOTIVO}. "
+            f"Temperatura, humedad, viento, radiación y hoja mojada siguen siendo de la "
+            f"{ZONA_NAVE}. El histórico guardado y el CSV conservan lo que midió cada sensor.")
 
 
 def variedades_de_zona(zona):
@@ -6695,7 +6857,12 @@ def parquet_bytes_to_climate_df(content):
 
 
 def upload_climate_snapshot_to_supabase(df, status_box=None, path=SUPABASE_FULL_CLIMATE_SNAPSHOT):
-    """Sube un snapshot Parquet comprimido rápido a Supabase Storage."""
+    """Sube un snapshot Parquet comprimido rápido a Supabase Storage.
+
+    Lo que se guarda es SIEMPRE lo que midieron los sensores: si hay lluvia prestada
+    (lluvia_prestada_devolver) se deshace antes de subir nada. Que la app calcule con una
+    lluvia prestada es una cosa; escribirla en el histórico sería otra muy distinta."""
+    df = lluvia_prestada_devolver(df)
     if not supabase_is_configured():
         return False, "Supabase no está configurado. Revisa SUPABASE_URL y SUPABASE_KEY en Secrets."
 
@@ -6911,7 +7078,7 @@ def render_climate_snapshot_panel():
             if cloud_df.empty:
                 st.warning(msg)
             else:
-                st.session_state.history_df = cloud_df
+                set_history_nave(cloud_df)
                 st.session_state.applied_period = None
                 st.success(msg)
                 st.rerun()
@@ -6922,7 +7089,7 @@ def render_climate_snapshot_panel():
             if cloud_df.empty:
                 st.warning(msg)
             else:
-                st.session_state.history_df = cloud_df
+                set_history_nave(cloud_df)
                 st.session_state.applied_period = None
                 st.success(msg)
                 st.rerun()
@@ -6981,7 +7148,7 @@ def render_supabase_climate_panel():
                 if cloud_df.empty:
                     st.warning(msg)
                 else:
-                    st.session_state.history_df = cloud_df
+                    set_history_nave(cloud_df)
                     st.session_state.applied_period = None
                     st.success(msg)
                     st.rerun()
@@ -6994,7 +7161,7 @@ def render_supabase_climate_panel():
                 if cloud_df.empty:
                     st.warning(msg)
                 else:
-                    st.session_state.history_df = cloud_df
+                    set_history_nave(cloud_df)
                     st.session_state.applied_period = None
                     st.success(msg)
                     st.rerun()
@@ -9540,7 +9707,7 @@ def import_panel():
                 elif df_sencrop.empty:
                     st.warning("No se obtuvieron datos de ningún sensor para ese periodo.")
                 else:
-                    base = st.session_state.get("history_df", pd.DataFrame(columns=CANONICAL_COLUMNS))
+                    base = history_sensor()   # CRUDO: lo prestado no se fusiona nunca
                     if base.empty:
                         final_sc = compact_history(df_sencrop)
                     elif merge_mode_sc == "Añadir solo datos nuevos":
@@ -9549,7 +9716,7 @@ def import_panel():
                         final_sc = compact_history(pd.concat([base, only_new], ignore_index=True))
                     else:
                         final_sc = compact_history(pd.concat([base, df_sencrop], ignore_index=True))
-                    st.session_state.history_df     = final_sc
+                    set_history_nave(final_sc)
                     st.session_state.applied_period = None
                     rng_min = pd.to_datetime(final_sc["fecha_hora"]).min().date()
                     rng_max = pd.to_datetime(final_sc["fecha_hora"]).max().date()
@@ -9619,7 +9786,7 @@ def import_panel():
             clear = st.button("Limpiar histórico de esta sesión")
 
         if clear:
-            st.session_state.history_df = pd.DataFrame(columns=CANONICAL_COLUMNS)
+            set_history_nave(pd.DataFrame(columns=CANONICAL_COLUMNS))
             st.session_state.last_import_errors = []
             st.session_state.last_import_diagnostics = []
             st.session_state.applied_period = None
@@ -9628,7 +9795,7 @@ def import_panel():
         if do_import:
             errors = []
             diagnostics = []
-            before_df    = st.session_state.history_df.copy()
+            before_df    = history_sensor().copy()   # CRUDO, como la base de Sencrop
             before_count = len(before_df)
             before_hours = set(before_df["fecha_hora"].dropna()) if not before_df.empty and "fecha_hora" in before_df.columns else set()
 
@@ -9675,7 +9842,7 @@ def import_panel():
             updated_hours  = len(new_hours & base_hours) if import_mode == "Actualizar histórico reemplazando coincidencias por fecha/hora" else 0
             ignored_existing = len(new_hours & base_hours) if import_mode == "Añadir solo datos nuevos, sin sobrescribir fechas existentes" else 0
 
-            st.session_state.history_df            = final_df
+            set_history_nave(final_df)
             st.session_state.last_import_errors    = errors
             st.session_state.last_import_diagnostics = diagnostics
             st.session_state.applied_period        = None
@@ -9945,6 +10112,12 @@ def instructions_tab():
 
             - **Desde el {ZONA_RIO_MANDA_DESDE:%d/%m/%Y}** cada campo se calcula con el clima de
               su zona: frío, grados-día, riesgo de enfermedades, riego, fenología y producción.
+            - **Desde el 01/09/2026 la lluvia de la Nave la pone el sensor del Río**, porque
+              el pluviómetro de la Nave se atascó (del 16 al 22 de diciembre registró 2,5 mm
+              de los 74,7 del Río). Es solo la lluvia, y solo en los cálculos: el histórico
+              guardado conserva lo que midió cada aparato, y el bloque «Nave vs Río» del
+              Comparador sigue comparando los datos crudos para que el fallo se vea. Se quita
+              en cuanto se limpie el pluviómetro.
             - **Antes de esa fecha** todo sale de la Nave. Los datos del Río del verano de 2026
               se guardan y se pueden ver y comparar, pero no deciden nada.
             - **Hoja mojada, viento y radiación** solo se miden en la Nave (hay un único sensor
@@ -11280,7 +11453,7 @@ def dashboard_tab(history, soil_type, hoja_threshold):
 
     st.download_button(
         "⬇️ Descargar histórico (CSV)",
-        data=history.to_csv(index=False).encode("utf-8-sig"),
+        data=lluvia_prestada_devolver(history).to_csv(index=False).encode("utf-8-sig"),
         file_name=f"historico_finca_gallinal_{pd.Timestamp.now():%Y%m%d}.csv",
         mime="text/csv",
         use_container_width=True,
@@ -11289,7 +11462,8 @@ def dashboard_tab(history, soil_type, hoja_threshold):
     )
 
     with st.expander("🔍 Calidad del dato", expanded=False):
-        avail_global = availability_table(history, min_dt, max_dt)
+        # También crudo: aquí se viene a ver qué está midiendo cada sensor.
+        avail_global = availability_table(history_sensor(), min_dt, max_dt)
         st_tabla(avail_global, use_container_width=True)
 
     st.markdown("#### Resumen últimos 30 días")
@@ -12621,7 +12795,14 @@ def comparator_tab(history, soil_type, hoja_threshold):
 
     with st.expander("🌊 Zona Nave vs Zona Río — cuánto se diferencian los dos sensores",
                      expanded=False):
-        render_comparacion_nave_rio(history, st.session_state.get("history_rio_df", pd.DataFrame()))
+        # CRUDO a propósito (history_sensor): esta es la pantalla con la que se descubrió
+        # que el pluviómetro de la Nave estaba atascado. Si comparase la lluvia prestada
+        # saldría cero diferencia y el fallo quedaría tapado.
+        if lluvia_prestada_aviso():
+            st.caption("🔧 Aquí se comparan los datos **crudos de cada sensor**, sin la lluvia "
+                       "prestada, que es de lo que se trata: ver si un aparato se está yendo.")
+        render_comparacion_nave_rio(history_sensor(),
+                                    st.session_state.get("history_rio_df", pd.DataFrame()))
 
     with st.expander("Comparar campañas de frío", expanded=False):
         chill_years_cmp = available_chill_analysis_years(history)
@@ -13638,6 +13819,8 @@ def render_water_balance(history, soil_type, start_ts, end_ts):
                    f"{metodo_rio} (Río) · cada campo usa el clima de SU zona (🌊 Río: temperatura, "
                    "humedad y lluvia de su sensor; radiación y viento de la Nave); la reserva es por "
                    "campo según su suelo.")
+        if lluvia_prestada_aviso(corto=True):
+            st.caption(lluvia_prestada_aviso(corto=True))
 
     with st.expander("💧 ¿Qué es la evapotranspiración? (explicado muy fácil)", expanded=False):
         st.markdown(
@@ -18157,11 +18340,16 @@ def build_weekly_priority_table_all_fields(hist, activities_df, period_df, start
 
 
 def notas_zona_rio_informe(metrics):
-    """Avisos de la Zona Río del informe semanal (mismo texto en pantalla, MD y PDF)."""
+    """Avisos de la Zona Río del informe semanal (mismo texto en pantalla, MD y PDF).
+
+    El aviso de la lluvia prestada va el primero y sale aunque no haya datos del Río: una
+    lluvia que no la mide quien parece es lo primero que hay que saber al leer el informe."""
+    _prestada = ([lluvia_prestada_aviso().replace("**", "")]
+                 if lluvia_prestada_aviso() else [])
     mr = (metrics or {}).get("rio") or {}
     if not mr:
-        return []
-    out = [f"🌊 {ZONA_RIO} ({', '.join(ZONA_RIO_CAMPOS)}): la temperatura, la humedad y la "
+        return _prestada
+    out = _prestada + [f"🌊 {ZONA_RIO} ({', '.join(ZONA_RIO_CAMPOS)}): la temperatura, la humedad y la "
            f"lluvia salen de su propio sensor en la vega del Aboño. El viento, la radiación y "
            f"la hoja mojada no se desdoblan — de humectación solo hay un sensor (Huertona) y "
            f"vale para las dos zonas."]
@@ -18559,8 +18747,14 @@ def _render_frescura_datos(compacto=False):
                 if _horas <= 36 and compacto:
                     st.caption(f"🌦️ Datos hasta **{_last:%d/%m %H:%M}**"
                                + (f" · 🌊 Río **{_last_rio:%d/%m %H:%M}**" if _rio_sufijo else ""))
+                    if lluvia_prestada_aviso(corto=True):
+                        st.caption(lluvia_prestada_aviso(corto=True))
                 elif _horas <= 36:
                     st.success(f"🌦️ Datos climáticos actualizados hasta **{_fecha_txt}**{_rio_sufijo}.")
+                # Un sensor averiado se avisa en TODAS las pantallas, estén los datos al día
+                # o no: quien abra la app tiene que saber de dónde sale la lluvia que ve.
+                if lluvia_prestada_aviso():
+                    st.warning(lluvia_prestada_aviso())
                 elif _horas <= 24 * 7:
                     _dias = int(_horas // 24)
                     st.warning(
@@ -23825,7 +24019,7 @@ def settings_tab():
 # Safety session-state initialization before main layout.
 # This prevents first-load errors if Streamlit reaches the layout before the normal initialization block.
 if "history_df" not in st.session_state:
-    st.session_state.history_df = pd.DataFrame(columns=CANONICAL_COLUMNS)
+    set_history_nave(pd.DataFrame(columns=CANONICAL_COLUMNS))
 # Zona Río: histórico APARTE. Ninguna pestaña lo recibe todavía (fase 1: solo se guarda
 # y se compara); `history_df` sigue siendo el de la Nave, igual que siempre.
 if "history_rio_df" not in st.session_state:
@@ -25642,7 +25836,7 @@ if not st.session_state.autoload_supabase_done and supabase_is_configured():
         _v, _e = _r("historico")
         _hist_df = _v[0] if _v else None
         if _hist_df is not None and not _hist_df.empty:
-            st.session_state.history_df = _hist_df
+            set_history_nave(_hist_df)
 
     # Zona Río (sensor «Gallinal Los Pinos»), de su propio fichero. Si aún no existe se
     # queda vacío sin avisar: no afecta a nada de lo demás.
@@ -25651,6 +25845,9 @@ if not st.session_state.autoload_supabase_done and supabase_is_configured():
         _rio_df = _v[0] if _v else None
         if _rio_df is not None and not _rio_df.empty:
             st.session_state.history_rio_df = _rio_df
+            # La lluvia prestada necesita los dos históricos: ahora que está el del Río,
+            # se vuelve a aplicar sobre el de la Nave.
+            refrescar_lluvia_prestada()
 
     # Agroptima
     if "actuaciones" in _res:
@@ -34808,6 +35005,10 @@ def build_daily_report_text(history_df, traps_df, activities_df,
                 f"hoja húmeda: {int(_m.get('leaf_events', 0))} eventos"
             )
             lines.append(f"  🌧️ Lluvia: {_n(_m.get('rain_total'))} mm")
+            # Un dato que no viene de donde parece se dice, también en Telegram.
+            if lluvia_prestada_ventana() is not None:
+                lines.append(f"     ↳ la mide el sensor «Gallinal Los Pinos»: el pluviómetro "
+                             f"de la {ZONA_NAVE} está averiado")
             lines.append(
                 f"  💨 Viento medio: {_n(_m.get('wind_mean'))} · "
                 f"ráfaga máx: {_n(_m.get('gust_max'))}"
